@@ -1502,6 +1502,76 @@ async def test_state_graph_add_node_timeout_composes_with_retry():
 
 
 @pytest.mark.anyio
+async def test_node_timeout_holds_max_concurrency_slot_until_cleanup_finishes():
+    """A timed-out node keeps its slot until its cancelled body has unwound."""
+
+    live = 0
+    peak = 0
+
+    # Named "a" so it is scheduled first and takes the only slot.
+    async def a(state: _TimeoutState) -> _TimeoutState:
+        nonlocal live, peak
+        live += 1
+        peak = max(peak, live)
+        try:
+            await asyncio.sleep(5.0)
+            return {"x": 1}
+        except asyncio.CancelledError:
+            await asyncio.sleep(0.3)  # async cleanup before unwinding
+            raise
+        finally:
+            live -= 1
+
+    async def b(state: _TimeoutState) -> dict:
+        nonlocal live, peak
+        live += 1
+        peak = max(peak, live)
+        try:
+            await asyncio.sleep(0.05)
+            return {}
+        finally:
+            live -= 1
+
+    builder = StateGraph(_TimeoutState)
+    builder.add_node("a", a, timeout=TimeoutPolicy(run_timeout=0.1))
+    builder.add_node("b", b)
+    builder.add_edge(START, "a")
+    builder.add_edge(START, "b")
+    builder.add_edge("a", END)
+    builder.add_edge("b", END)
+    graph = builder.compile()
+
+    with pytest.raises(NodeTimeoutError):
+        await graph.ainvoke({"x": 0}, {"max_concurrency": 1})
+    await asyncio.sleep(0.5)
+    assert peak == 1
+
+
+@pytest.mark.anyio
+async def test_arun_with_retry_timeout_cleanup_wait_is_bounded():
+    """A proc that ignores cancellation can't delay the timeout indefinitely."""
+
+    release = asyncio.Event()
+
+    class StubbornProc:
+        async def ainvoke(self, input, config):
+            try:
+                await asyncio.sleep(5.0)
+            except asyncio.CancelledError:
+                await release.wait()
+            return "late"
+
+    task = _make_task(StubbornProc(), timeout=_idle_timeout(0.05), name="stubborn")
+    started = time.monotonic()
+    with patch("langgraph.pregel._retry._CANCEL_GRACE_SECS", 0.1):
+        with pytest.raises(NodeTimeoutError):
+            await arun_with_retry(task, retry_policy=None)
+    assert time.monotonic() - started < 2.0
+    release.set()
+    await asyncio.sleep(0)
+
+
+@pytest.mark.anyio
 async def test_task_decorator_timeout_e2e():
     @task(timeout=TimeoutPolicy(idle_timeout=0.05))
     async def slow_task(x: int) -> int:

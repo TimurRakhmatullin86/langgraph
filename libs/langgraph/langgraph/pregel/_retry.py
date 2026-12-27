@@ -326,6 +326,11 @@ def _is_user_raised_cancelled() -> bool:
     return current.cancelling() == 0
 
 
+# How long a timed-out attempt gets to unwind after being cancelled before
+# `NodeTimeoutError` is raised regardless.
+_CANCEL_GRACE_SECS = 5.0
+
+
 def _drain_cancelled(task: asyncio.Task[Any]) -> None:
     # Mark the abandoned task's exception as retrieved so asyncio doesn't log it.
     with suppress(asyncio.CancelledError):
@@ -485,6 +490,11 @@ async def _arun_with_timeout(
                 task.writes.clear()
                 bg.cancel()
                 bg.add_done_callback(_drain_cancelled)
+                # Let the cancelled attempt unwind before raising, so the
+                # caller's `max_concurrency` slot is not released while the
+                # node body is still running its cleanup. The wait is bounded
+                # so a node that ignores cancellation can't hang the run.
+                await asyncio.wait({bg}, timeout=_CANCEL_GRACE_SECS)
                 raise NodeTimeoutError(
                     task.name,
                     elapsed,
